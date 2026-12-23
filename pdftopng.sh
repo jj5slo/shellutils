@@ -1,5 +1,8 @@
 #!/bin/bash
 
+# 拡張グロブ（extglob）を有効化（数字のマッチングに使用）
+shopt -s extglob
+
 # ----------------------------------------
 # 1つのPDFファイルを処理する関数
 # ----------------------------------------
@@ -17,37 +20,67 @@ process_pdf() {
 	local dirpath=$(dirname "$pdf_file")
 	local filename=$(basename "$pdf_file")
 	filename="${filename%.*}"
-	
+
 	# 出力プレフィックス（ディレクトリ + ファイル名）
 	local output_prefix="${dirpath}/${filename}"
 
 	# 自動モードの場合は更新日時を比較
 	if [ "$auto_mode" -eq 1 ]; then
-		shopt -s nullglob
-		# サフィックスなし・あり双方の既存PNGを検索
-		local existing_pngs=("${output_prefix}.png" "${output_prefix}_"*.png)
-		shopt -u nullglob
-
-		# 既に変換済みのPNGが存在し、かつPDFより新しければスキップ
-		if [ ${#existing_pngs[@]} -gt 0 ] && [ ! "$pdf_file" -nt "${existing_pngs[0]}" ]; then
-			echo "Skip: $pdf_file (PNG is already up-to-date)"
-			return
+		local pages
+		pages=$(LC_ALL=C pdfinfo "$pdf_file" |
+			awk '/^Pages:/ {print $2}')
+	
+		if [[ "$pages" =~ ^[1-9][0-9]*$ ]]; then
+			local up_to_date=1
+			local png
+			local i
+	
+			for ((i=1; i<=pages; i++)); do
+				if [ "$pages" -eq 1 ]; then
+					png="${output_prefix}.png"
+				else
+					png="${output_prefix}_(${i}).png"
+				fi
+	
+				if [[ ! -f "$png" || ! -s "$png" ||
+					  "$pdf_file" -nt "$png" ]]; then
+					up_to_date=0
+					break
+				fi
+			done
+	
+			if [ "$up_to_date" -eq 1 ]; then
+				echo "Skip: $pdf_file (PNG is already up-to-date)"
+				return
+			fi
 		fi
 	fi
-
 	echo "Processing: $pdf_file"
 
-	# PDFを複数ページのPNGに変換 (300dpi, 区切り文字を "_" に指定)
+	# 変換前に古い画像（単一用 .png / 複数用 _(数字).png / 一時変換用 _数字.png）をクリア
+	rm -f "${output_prefix}.png" "${output_prefix}_("+([0-9])").png" "${output_prefix}_"+([0-9]).png
+
+	# PDFを一旦 _数字.png に変換 (300dpi)
 	pdftoppm "$pdf_file" -r 300 -png -sep "_" "$output_prefix"
 
-	# 生成されたPNGファイル一覧を取得
+	# 今回生成された一時PNG（_数字.png）一覧を取得
 	shopt -s nullglob
-	local generated_pngs=("${output_prefix}_"*.png)
+	local generated_pngs=("${output_prefix}_"+([0-9]).png)
 	shopt -u nullglob
 
-	# 1ページのみ（生成された画像が1枚）の場合はサフィックスを取り除いてリネーム
+	# 枚数に応じたリネーム処理
 	if [ ${#generated_pngs[@]} -eq 1 ]; then
+		# 1ページのみ：サフィックスなしの ファイル名.png にリネーム
 		mv -f "${generated_pngs[0]}" "${output_prefix}.png"
+	elif [ ${#generated_pngs[@]} -gt 1 ]; then
+		# 複数ページ：ファイル名_(1).png, ファイル名_(2).png ... にリネーム
+		for f in "${generated_pngs[@]}"; do
+			local num="${f#"${output_prefix}_"}"
+			num="${num%.png}"
+			# 先頭のゼロを除去（例: 01 -> 1）
+			num=$((10#$num))
+			mv -f "$f" "${output_prefix}_(${num}).png"
+		done
 	fi
 }
 
@@ -64,12 +97,12 @@ if [ $# -eq 0 ]; then
 		echo "No PDF files found in the current directory."
 		exit 1
 	fi
-	
+
 	echo "Auto-detecting all PDF files..."
 	for pdf in "${pdf_files[@]}"; do
 		process_pdf "$pdf" 1  # AUTO_MODE=1 として実行
 	done
-	
+
 	echo "Done!"
 	exit 0
 fi
@@ -100,7 +133,7 @@ for arg in "$@"; do
 	elif [ -f "$arg" ]; then
 		# 個別にファイル指定された場合は強制上書き（AUTO_MODE=0）として処理する
 		process_pdf "$arg" 0
-		
+
 	# 3. 存在しない、または無効なパスの場合
 	else
 		echo "Skip: $arg (Not found or not a valid file/directory)"
